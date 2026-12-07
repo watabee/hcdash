@@ -31,7 +31,7 @@ STYLES: dict[str, tuple[str, str]] = {
     "working": ("●", "bold orange1"),
     "blocked": ("◆", "bold light_coral"),
     "error": ("✖", "bold red"),
-    "done": ("✔", "dodger_blue1"),
+    "done": ("✔", "spring_green2"),
     "idle": ("○", "grey62"),
     "finished": ("■", "grey50"),
     "unknown": ("·", "grey50"),
