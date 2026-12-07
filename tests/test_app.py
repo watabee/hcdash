@@ -1,0 +1,140 @@
+import json
+import stat
+import textwrap
+
+from hcdash.app import AgentTree, HcDash
+from hcdash.notify import Notifier
+
+SNAPSHOT = {
+    "channel": None,
+    "seq": 1,
+    "terminals": [
+        {"address": "t1", "name": "launcher", "cwd": "/w/proj", "state": "live", "parent": None,
+         "status": {"app": "claude-code", "state": "working"}, "created_ms": 1},
+        {"address": "t2", "name": "orchestrator", "cwd": "/w/proj", "state": "live", "parent": "t1",
+         "status": {"app": "claude-code", "state": "working"}, "created_ms": 2},
+    ],
+}
+EVENT = {"jsonrpc": "2.0", "method": "event", "params": {
+    "terminal": "t2", "type": "status", "seq": 2,
+    "data": {"status": {"app": "claude-code", "state": "blocked", "kind": "permission", "msg": "approve Write"}},
+}}
+
+
+def fake_hc(tmp_path):
+    path = tmp_path / "hc"
+    path.write_text(textwrap.dedent(f"""\
+        #!/bin/sh
+        if [ "$1" = events ]; then
+          echo '{json.dumps(SNAPSHOT)}'
+          sleep 0.3
+          echo '{json.dumps(EVENT)}'
+          exec sleep 30
+        fi
+        """))
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path)
+
+
+async def test_app_shows_tree_and_alerts(tmp_path):
+    played = []
+    app = HcDash(hc=fake_hc(tmp_path), notifier=Notifier(player=played.append))
+    async with app.run_test(size=(120, 30)) as pilot:
+        for _ in range(40):
+            await pilot.pause(0.05)
+            if played:
+                break
+        await pilot.pause(0.2)
+        tree = app.query_one(AgentTree)
+        group = tree.root.children[0]
+        assert "proj" in str(group.label)
+        launcher = group.children[0]
+        assert "launcher" in str(launcher.label)
+        orchestrator = launcher.children[0]
+        assert "approve Write" in str(orchestrator.label)
+        assert played == ["/System/Library/Sounds/Ping.aiff"]
+        assert tree.cursor_node is not None
+
+
+CREATED = {"jsonrpc": "2.0", "method": "event", "params": {
+    "terminal": "t0", "type": "created", "seq": 3,
+    "data": {"address": "t0", "name": "early", "cwd": "/w/proj", "state": "live", "parent": None,
+             "status": None, "created_ms": 0},
+}}
+
+
+async def wait_for(pilot, cond, timeout=3.0):
+    for _ in range(int(timeout / 0.05)):
+        if cond():
+            return
+        await pilot.pause(0.05)
+    raise AssertionError("condition not met")
+
+
+def scripted_hc(tmp_path, lines, delay=0.5):
+    path = tmp_path / "hc"
+    body = "\n".join(f"  echo '{json.dumps(l)}'\n  sleep {delay}" for l in lines)
+    path.write_text(f"#!/bin/sh\nif [ \"$1\" = events ]; then\n{body}\n  exec sleep 30\nfi\n")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path)
+
+
+async def test_cursor_survives_rebuild(tmp_path):
+    app = HcDash(hc=scripted_hc(tmp_path, [SNAPSHOT, CREATED], delay=0.6),
+                 notifier=Notifier(player=lambda _: None))
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        await pilot.press("down")
+        assert tree.cursor_node.data == ("t", "t2")
+        await wait_for(pilot, lambda: "t0" in app._term_nodes)  # rebuilt above the cursor
+        await pilot.pause(0.1)
+        assert tree.cursor_node.data == ("t", "t2")
+
+
+async def test_enter_attaches_selected_terminal(tmp_path, monkeypatch):
+    import contextlib
+    import hcdash.app as appmod
+
+    calls = []
+    monkeypatch.setattr(appmod.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    app = HcDash(hc=scripted_hc(tmp_path, [SNAPSHOT]), notifier=Notifier(player=lambda _: None))
+    monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        await pilot.press("down", "enter")
+        await pilot.press("o")
+        await pilot.pause(0.1)
+    hc = app.hc
+    assert calls == [[hc, "attach", "t2"], [hc, "attach", "--observe", "t2"]]
+
+
+async def test_alerts_still_play_while_attached(tmp_path, monkeypatch):
+    import contextlib
+    import threading
+    import hcdash.app as appmod
+
+    played = []
+    release = threading.Event()
+    attached = threading.Event()
+
+    def blocking_run(cmd, **kw):
+        attached.set()
+        release.wait(5)
+
+    monkeypatch.setattr(appmod.subprocess, "run", blocking_run)
+    # the blocked event arrives 1s after the snapshot, while we are attached
+    app = HcDash(hc=scripted_hc(tmp_path, [SNAPSHOT, EVENT], delay=1.0),
+                 notifier=Notifier(player=played.append))
+    monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        await pilot.press("enter")
+        await wait_for(pilot, attached.is_set)
+        await wait_for(pilot, lambda: played)  # sound played before detaching
+        assert attached.is_set() and not release.is_set()
+        release.set()
+        await pilot.pause(0.2)
+        assert "approve Write" in str(app._term_nodes["t2"].label)

@@ -1,0 +1,456 @@
+"""hcdash: a TUI dashboard for herdr-core (hc) terminals."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+from rich.cells import cell_len
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.widgets import Footer, Static, Tree
+from textual.widgets.tree import TreeNode
+
+from . import model
+from .model import Group, Node, Terminal
+from .notify import Notifier
+
+STYLES: dict[str, tuple[str, str]] = {
+    # state: (icon, style)
+    "working": ("●", "bold dodger_blue1"),
+    "blocked": ("◆", "bold orange1"),
+    "error": ("✖", "bold red"),
+    "done": ("✔", "green"),
+    "idle": ("○", "cyan"),
+    "finished": ("■", "grey50"),
+    "unknown": ("·", "grey50"),
+}
+SUMMARY_ORDER = ["blocked", "error", "working", "done", "idle", "finished", "unknown"]
+LABELS = {
+    "working": "作業中",
+    "blocked": "承認待ち",
+    "error": "エラー",
+    "done": "完了",
+    "idle": "入力待ち",
+    "finished": "終了",
+    "unknown": "実行中",  # live, but the program reports no status (e.g. a shell)
+}
+
+
+def ago(ms: int | None, now: float | None = None) -> str:
+    if not ms:
+        return ""
+    secs = max(0, int((now if now is not None else time.time()) - ms / 1000))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m"
+    if secs < 86400:
+        return f"{secs // 3600}h{secs % 3600 // 60:02d}m"
+    return f"{secs // 86400}d"
+
+
+def terminal_label(t: Terminal) -> Text:
+    state = model.display_state(t)
+    icon, style = STYLES.get(state, STYLES["unknown"])
+    label = Text()
+    label.append(f"{icon} ", style=style)
+    word = LABELS.get(state, state)
+    label.append(word + " " * max(0, 8 - cell_len(word)), style=style)
+    label.append("  ")
+    label.append(t.get("name") or t.get("address") or "?", style="bold" if state != "finished" else "grey50")
+    label.append(f"  {model.agent_name(t)}", style="grey62")
+    msg = model.status_msg(t)
+    if msg:
+        label.append(f"  {msg}", style="italic orange1" if state == "blocked" else "italic grey70")
+    since = ago(t.get("status_ms") or t.get("finished_ms") or t.get("created_ms"))
+    if since:
+        label.append(f"  {since}", style="grey50")
+    label.append(f"  {t.get('address', '')}", style="grey42")
+    return label
+
+
+def counts_text(terms: list[Terminal]) -> Text:
+    counts: dict[str, int] = {}
+    for t in terms:
+        s = model.display_state(t)
+        counts[s] = counts.get(s, 0) + 1
+    out = Text()
+    for s in SUMMARY_ORDER:
+        if counts.get(s):
+            icon, style = STYLES[s]
+            out.append(f" {icon}{counts[s]}", style=style)
+    return out
+
+
+def group_label(g: Group) -> Text:
+    terms = g.all_terminals()
+    label = Text()
+    label.append(f"{g.name}", style="bold underline")
+    label.append(f"  ({len(terms)})", style="grey50")
+    label.append_text(counts_text(terms))
+    return label
+
+
+class AgentTree(Tree):
+    BINDINGS = [
+        Binding("enter", "app.attach", "接続"),
+        Binding("o", "app.observe", "見るだけ"),
+        Binding("space", "toggle_node", "開閉"),
+        Binding("j", "cursor_down", "下", show=False),
+        Binding("k", "cursor_up", "上", show=False),
+    ]
+
+
+class HcDash(App):
+    TITLE = "hcdash"
+    CSS = """
+    Screen { layout: vertical; }
+    #summary { height: 1; padding: 0 1; background: $panel; }
+    AgentTree { height: 1fr; }
+    #detail { height: auto; max-height: 8; padding: 0 1; border-top: solid $panel-lighten-2; }
+    """
+    BINDINGS = [
+        Binding("f", "toggle_finished", "終了分"),
+        Binding("m", "toggle_mute", "消音"),
+        Binding("r", "reconnect", "再読込"),
+        Binding("q", "quit", "終了"),
+    ]
+
+    def __init__(
+        self,
+        hc: str = "hc",
+        labels: list[str] | None = None,
+        show_finished: bool = False,
+        notifier: Notifier | None = None,
+    ) -> None:
+        super().__init__()
+        self.hc = hc
+        self.labels = labels or []
+        self.show_finished = show_finished
+        self.notifier = notifier or Notifier()
+        self.terms: dict[str, Terminal] = {}
+        self.connected = False
+        self._structure: tuple | None = None
+        self._term_nodes: dict[str, TreeNode] = {}
+        self._group_nodes: dict[str, TreeNode] = {}
+        self._render_pending = False
+        self._fetching: set[str] = set()
+        self._events_proc: asyncio.subprocess.Process | None = None
+        self._reconnect_requested = False
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="summary")
+        tree = AgentTree("hc", id="tree")
+        tree.show_root = False
+        tree.auto_expand = False
+        tree.guide_depth = 3
+        yield tree
+        yield Static(id="detail")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one(AgentTree).focus()
+        self._render_summary()
+        self.run_worker(self._follow_events(), exclusive=True, group="events")
+        self.set_interval(5, self._render_now)
+
+    def on_unmount(self) -> None:
+        if self._events_proc is not None and self._events_proc.returncode is None:
+            self._events_proc.terminate()
+
+    # ---- data feed -------------------------------------------------------
+
+    async def _follow_events(self) -> None:
+        cmd = [self.hc, "events", "--json"]
+        for label in self.labels:
+            cmd += ["--label", label]
+        while True:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    limit=64 * 1024 * 1024,  # snapshot lines are large
+                )
+            except OSError as e:
+                self.connected = False
+                self._render_summary(f"hc を起動できません: {e}")
+                await asyncio.sleep(5)
+                continue
+            self._events_proc = proc
+            assert proc.stdout is not None
+            async for raw in proc.stdout:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict):
+                    self._handle(msg)
+            await proc.wait()
+            self.connected = False
+            if self._reconnect_requested:
+                self._reconnect_requested = False
+                continue
+            self._render_summary("hc events が終了しました。再接続します…")
+            await asyncio.sleep(2)
+
+    def _handle(self, msg: dict[str, Any]) -> None:
+        res = model.apply_line(self.terms, msg)
+        if res.snapshot:
+            self.connected = True
+        if res.alert:
+            t = self.terms.get(res.address or "")
+            self.notifier.alert(res.alert)
+            if t is not None and res.alert in ("blocked", "error"):
+                self.notify(
+                    f"{t.get('name') or res.address}: {LABELS[res.alert]} {model.status_msg(t)}",
+                    severity="warning" if res.alert == "blocked" else "error",
+                )
+        if res.fetch and res.fetch not in self._fetching:
+            self._fetching.add(res.fetch)
+            self.run_worker(self._fetch(res.fetch), group="fetch")
+        if res.changed or res.snapshot:
+            self._schedule_render()
+
+    async def _fetch(self, addr: str) -> None:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.hc, "get", addr, "--json",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await proc.communicate()
+            if proc.returncode == 0:
+                t = json.loads(out)
+                if isinstance(t, dict) and t.get("address"):
+                    self.terms[t["address"]] = t
+                    self._schedule_render()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._fetching.discard(addr)
+
+    # ---- rendering -------------------------------------------------------
+
+    def _schedule_render(self) -> None:
+        if not self._render_pending:
+            self._render_pending = True
+            self.set_timer(0.05, self._render_now)
+
+    def _render_now(self) -> None:
+        self._render_pending = False
+        groups = model.build_groups(self.terms, self.show_finished)
+        key = model.structure_key(groups)
+        if key != self._structure:
+            self._rebuild(groups)
+            self._structure = key
+        else:
+            for g in groups:
+                if g.name in self._group_nodes:
+                    self._group_nodes[g.name].set_label(group_label(g))
+            for addr, node in self._term_nodes.items():
+                if addr in self.terms:
+                    node.set_label(terminal_label(self.terms[addr]))
+        self._render_summary()
+        self._render_detail()
+
+    def _rebuild(self, groups: list[Group]) -> None:
+        tree = self.query_one(AgentTree)
+        cursor = tree.cursor_node
+        keep = cursor.data if cursor is not None else None
+        collapsed = {
+            n.data for n in [*self._group_nodes.values(), *self._term_nodes.values()]
+            if n.allow_expand and not n.is_expanded
+        }
+        tree.clear()
+        self._term_nodes.clear()
+        self._group_nodes.clear()
+
+        def add(parent: TreeNode, n: Node) -> None:
+            addr = n.term["address"]
+            data = ("t", addr)
+            if n.children:
+                child = parent.add(terminal_label(n.term), data=data, expand=data not in collapsed)
+            else:
+                child = parent.add_leaf(terminal_label(n.term), data=data)
+            self._term_nodes[addr] = child  # before children: keeps display order
+            for c in n.children:
+                add(child, c)
+
+        for g in groups:
+            data = ("g", g.name)
+            gnode = tree.root.add(group_label(g), data=data, expand=data not in collapsed)
+            self._group_nodes[g.name] = gnode
+            for r in g.roots:
+                add(gnode, r)
+
+        target = None
+        if keep is not None:
+            kind, value = keep
+            target = (self._term_nodes if kind == "t" else self._group_nodes).get(value)
+        if target is None:
+            target = self._first_attention_node()
+        if target is not None:
+            self.call_after_refresh(self._move_cursor, target)
+
+    def _move_cursor(self, node: TreeNode, tries: int = 20) -> None:
+        tree = self.query_one(AgentTree)
+        if node.tree is not tree or node not in self._term_nodes.values() and node not in self._group_nodes.values():
+            return  # rebuilt again since; that rebuild places the cursor
+        if node.line < 0:
+            # Lines are laid out lazily after a rebuild; wait for them.
+            if tries > 0:
+                self.set_timer(0.02, lambda: self._move_cursor(node, tries - 1))
+            return
+        tree.move_cursor(node)
+        self._render_detail()
+
+    def _first_attention_node(self) -> TreeNode | None:
+        for state in ("blocked", "error"):
+            for addr, node in self._term_nodes.items():
+                if model.display_state(self.terms.get(addr, {})) == state:
+                    return node
+        return next(iter(self._term_nodes.values()), None)
+
+    def _render_summary(self, note: str | None = None) -> None:
+        live = [t for t in self.terms.values() if self.show_finished or t.get("state") != "finished"]
+        text = Text()
+        text.append("hcdash", style="bold")
+        text.append(f"  {len(live)} terminals", style="grey62")
+        text.append_text(counts_text(live))
+        flags = []
+        if not self.connected:
+            flags.append("接続中…" if note is None else note)
+        if self.notifier.muted:
+            flags.append("🔇 消音")
+        if self.show_finished:
+            flags.append("終了分を表示")
+        if self.labels:
+            flags.append("label: " + ", ".join(self.labels))
+        if flags:
+            text.append("   " + " · ".join(flags), style="yellow")
+        self.query_one("#summary", Static).update(text)
+
+    def _render_detail(self) -> None:
+        detail = self.query_one("#detail", Static)
+        t = self._selected_terminal()
+        if t is None:
+            detail.update(Text("Enter: 接続 / o: 見るだけ / space: 開閉 / f: 終了分 / m: 消音", style="grey50"))
+            return
+        state = model.display_state(t)
+        icon, style = STYLES.get(state, STYLES["unknown"])
+        text = Text()
+        text.append(f"{t.get('name') or ''} ", style="bold")
+        text.append(f"({t.get('address')})  ", style="grey50")
+        text.append(f"{icon} {LABELS.get(state, state)}", style=style)
+        text.append(f"  {model.agent_name(t)}  turn {t.get('turn', '-')}\n", style="grey62")
+        msg = model.status_msg(t)
+        if msg:
+            text.append(f"{msg}\n", style="italic")
+        if t.get("title"):
+            text.append(f"{t['title']}\n")
+        text.append(f"{t.get('cwd', '')}\n", style="grey62")
+        labels = t.get("labels") or {}
+        extra = []
+        if labels.get("multi-agent.run"):
+            extra.append(f"run {labels['multi-agent.run']}")
+        if labels.get("multi-agent.role"):
+            extra.append(f"role {labels['multi-agent.role']}")
+        if t.get("parent"):
+            parent = self.terms.get(t["parent"], {})
+            extra.append(f"parent {parent.get('name') or t['parent']}")
+        if t.get("state") == "finished":
+            extra.append(f"exit {t.get('exit_code')}")
+        if extra:
+            text.append("  ".join(extra), style="grey50")
+        detail.update(text)
+
+    def on_tree_node_highlighted(self, _event: Tree.NodeHighlighted) -> None:
+        self._render_detail()
+
+    # ---- actions ---------------------------------------------------------
+
+    def _selected_terminal(self) -> Terminal | None:
+        node = self.query_one(AgentTree).cursor_node
+        if node is None or not node.data or node.data[0] != "t":
+            return None
+        return self.terms.get(node.data[1])
+
+    async def action_attach(self) -> None:
+        await self._attach(observe=False)
+
+    async def action_observe(self) -> None:
+        await self._attach(observe=True)
+
+    async def _attach(self, observe: bool) -> None:
+        tree = self.query_one(AgentTree)
+        node = tree.cursor_node
+        if node is not None and node.data and node.data[0] == "g":
+            node.toggle()
+            return
+        t = self._selected_terminal()
+        if t is None:
+            return
+        if t.get("state") == "finished":
+            self.notify("終了したターミナルには接続できません", severity="warning")
+            return
+        cmd = [self.hc, "attach"] + (["--observe"] if observe else []) + [t["address"]]
+        name = t.get("name") or t["address"]
+        mode = "見るだけで接続" if observe else "接続"
+        try:
+            with self.suspend():
+                sys.stdout.write(f"\x1b[2J\x1b[H{name} に{mode}します（Ctrl+\\ でダッシュボードに戻ります）\n")
+                sys.stdout.flush()
+                # Run off the event loop so `hc events` keeps being read and
+                # alert sounds still play while the user is attached. Output
+                # is not drawn while suspended: the driver's writer is stopped.
+                await asyncio.to_thread(subprocess.run, cmd)
+        except Exception as e:  # SuspendNotSupported and friends
+            self.notify(f"接続できませんでした: {e}", severity="error")
+        self._render_now()
+
+    def action_toggle_finished(self) -> None:
+        self.show_finished = not self.show_finished
+        self._render_now()
+
+    def action_toggle_mute(self) -> None:
+        self.notifier.muted = not self.notifier.muted
+        self._render_summary()
+
+    def action_reconnect(self) -> None:
+        if self._events_proc is not None and self._events_proc.returncode is None:
+            self._reconnect_requested = True
+            self._events_proc.terminate()
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="hcdash", description="herdr-core (hc) のターミナルを一覧するダッシュボード")
+    p.add_argument("--all", action="store_true", help="終了したターミナルも表示する")
+    p.add_argument("--label", action="append", default=[], metavar="K=V", help="このラベルを持つターミナルだけ表示する（複数可）")
+    p.add_argument("--no-sound", action="store_true", help="通知音を鳴らさない")
+    p.add_argument("--sound-done", default=None, metavar="FILE", help="完了・入力待ちの音")
+    p.add_argument("--sound-blocked", default=None, metavar="FILE", help="承認待ちの音")
+    p.add_argument("--sound-error", default=None, metavar="FILE", help="エラーの音")
+    p.add_argument("--hc", default=os.environ.get("HCDASH_HC", "hc"), help="hc コマンドのパス")
+    args = p.parse_args(argv)
+
+    if shutil.which(args.hc) is None:
+        p.error(f"{args.hc} が見つかりません")
+    notifier = Notifier(muted=args.no_sound)
+    for kind, path in (("done", args.sound_done), ("blocked", args.sound_blocked), ("error", args.sound_error)):
+        if path:
+            notifier.sounds[kind] = path
+    HcDash(hc=args.hc, labels=args.label, show_finished=args.all, notifier=notifier).run()
+
+
+if __name__ == "__main__":
+    main()
