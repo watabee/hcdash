@@ -112,6 +112,7 @@ class AgentTree(Tree):
 
 class HcDash(App):
     TITLE = "hcdash"
+    ENABLE_COMMAND_PALETTE = False
     CSS = """
     Screen { layout: vertical; }
     #summary { height: 1; padding: 0 1; background: $panel; }
