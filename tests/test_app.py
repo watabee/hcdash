@@ -148,3 +148,73 @@ def test_working_label_spins_and_others_do_not():
     assert str(terminal_label(working, 0))[0] == SPINNER[0]
     assert str(terminal_label(working, 1))[0] == SPINNER[1]
     assert str(terminal_label(done, 0)) == str(terminal_label(done, 1))
+
+
+def launching_hc(tmp_path, run_output, run_code=0):
+    """events: SNAPSHOT; run: record argv to run.log and print run_output."""
+    path = tmp_path / "hc"
+    log = tmp_path / "run.log"
+    path.write_text(textwrap.dedent(f"""\
+        #!/bin/sh
+        if [ "$1" = events ]; then
+          echo '{json.dumps(SNAPSHOT)}'
+          exec sleep 30
+        fi
+        if [ "$1" = run ]; then
+          printf '%s\\n' "$@" > {log}
+          echo '{run_output}'
+          exit {run_code}
+        fi
+        """))
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path), log
+
+
+async def test_n_starts_a_session_and_attaches(tmp_path, monkeypatch):
+    import contextlib
+    import hcdash.app as appmod
+    from textual.widgets import Input
+
+    calls = []
+    monkeypatch.setattr(appmod.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    hc, log = launching_hc(tmp_path, json.dumps({"address": "t9", "name": "fresh", "cwd": "/w/proj", "state": "live"}))
+    app = HcDash(hc=hc, labels=["team=a"], notifier=Notifier(player=lambda _: None))
+    monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        await pilot.press("down", "n")  # on the child: the default cwd is still the root's
+        await pilot.pause(0.1)
+        assert app.screen.query_one("#new-cwd", Input).value == "/w/proj"
+        app.screen.query_one("#new-command", Input).value = "claude --model opus"
+        app.screen.query_one("#new-name", Input).value = "fresh"
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: calls)
+    assert log.read_text().split("\n")[:-1] == [
+        "run", "--bg", "--json", "--no-parent", "--cwd", "/w/proj", "--name", "fresh",
+        "--label", "team=a", "--", "claude", "--model", "opus",
+    ]
+    assert calls == [[hc, "attach", "t9"]]
+
+
+async def test_new_session_escape_and_errors(tmp_path, monkeypatch):
+    import hcdash.app as appmod
+
+    calls = []
+    monkeypatch.setattr(appmod.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    err = json.dumps({"error": {"kind": "usage", "message": "name taken"}})
+    hc, log = launching_hc(tmp_path, err, run_code=2)
+    app = HcDash(hc=hc, notifier=Notifier(player=lambda _: None))
+    notes = []
+    monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(msg))
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None)
+        await pilot.press("n", "escape")
+        await pilot.pause(0.1)
+        assert not log.exists() and not isinstance(app.screen, appmod.NewSessionScreen)
+        await pilot.press("n", "enter")
+        await wait_for(pilot, lambda: notes)
+    assert "name taken" in notes[0]
+    assert calls == []
+

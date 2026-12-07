@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,9 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.widgets import Footer, Static, Tree
+from textual.containers import Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Footer, Input, Label, Static, Tree
 from textual.widgets.tree import TreeNode
 
 from . import model
@@ -109,6 +112,48 @@ class AgentTree(Tree):
     ]
 
 
+class NewSessionScreen(ModalScreen[dict[str, str] | None]):
+    """Ask what to start, and where. Dismisses with the answers, or None."""
+
+    DEFAULT_CSS = """
+    NewSessionScreen { align: center middle; }
+    #new-session { width: 80; height: auto; padding: 1 2; border: round $accent; background: $surface; }
+    #new-session Label { margin-top: 1; color: $text-muted; }
+    #new-session #new-title { margin-top: 0; color: $text; text-style: bold; }
+    #new-session #new-hint { margin-top: 1; color: $text-muted; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "cancel")]
+
+    def __init__(self, command: str, cwd: str) -> None:
+        super().__init__()
+        self._command = command
+        self._cwd = cwd
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="new-session"):
+            yield Label("新しいセッション", id="new-title")
+            yield Label("コマンド")
+            yield Input(self._command, id="new-command")
+            yield Label("作業ディレクトリ")
+            yield Input(self._cwd, id="new-cwd")
+            yield Label("名前（空なら hc が付けます）")
+            yield Input("", placeholder="a-z 0-9 - _", id="new-name")
+            yield Label("enter: 起動して接続 / tab: 次の欄 / esc: やめる", id="new-hint")
+
+    def on_input_submitted(self, _event: Input.Submitted) -> None:
+        values = {
+            key: self.query_one(f"#new-{key}", Input).value.strip()
+            for key in ("command", "cwd", "name")
+        }
+        if not values["command"]:
+            self.notify("コマンドを入力してください", severity="warning")
+            return
+        self.dismiss(values)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class HcDash(App):
     TITLE = "hcdash"
     ENABLE_COMMAND_PALETTE = False
@@ -119,6 +164,7 @@ class HcDash(App):
     #detail { height: auto; max-height: 8; padding: 0 1; border-top: solid $panel-lighten-2; }
     """
     BINDINGS = [
+        Binding("n", "new_session", "new"),
         Binding("f", "toggle_finished", "finished"),
         Binding("m", "toggle_mute", "mute"),
         Binding("r", "reconnect", "reload"),
@@ -131,9 +177,11 @@ class HcDash(App):
         labels: list[str] | None = None,
         show_finished: bool = False,
         notifier: Notifier | None = None,
+        new_command: str = "claude",
     ) -> None:
         super().__init__()
         self.hc = hc
+        self.new_command = new_command
         self.labels = labels or []
         self.show_finished = show_finished
         self.notifier = notifier or Notifier()
@@ -359,7 +407,7 @@ class HcDash(App):
         detail = self.query_one("#detail", Static)
         t = self._selected_terminal()
         if t is None:
-            detail.update(Text("enter: attach / o: observe / space: expand / f: finished / m: mute", style="grey50"))
+            detail.update(Text("enter: attach / o: observe / n: new / space: expand / f: finished / m: mute", style="grey50"))
             return
         state = model.display_state(t)
         icon, style = STYLES.get(state, STYLES["unknown"])
@@ -418,8 +466,10 @@ class HcDash(App):
         if t.get("state") == "finished":
             self.notify("終了したターミナルには接続できません", severity="warning")
             return
-        cmd = [self.hc, "attach"] + (["--observe"] if observe else []) + [t["address"]]
-        name = t.get("name") or t["address"]
+        await self._attach_address(t["address"], t.get("name") or t["address"], observe)
+
+    async def _attach_address(self, address: str, name: str, observe: bool = False) -> None:
+        cmd = [self.hc, "attach"] + (["--observe"] if observe else []) + [address]
         mode = "見るだけで接続" if observe else "接続"
         try:
             with self.suspend():
@@ -432,6 +482,65 @@ class HcDash(App):
         except Exception as e:  # SuspendNotSupported and friends
             self.notify(f"接続できませんでした: {e}", severity="error")
         self._render_now()
+
+    def _default_cwd(self) -> str:
+        """The project of the selected row: its root terminal's cwd."""
+        node = self.query_one(AgentTree).cursor_node
+        if node is not None and node.data and node.data[0] == "g":
+            node = node.children[0] if node.children else None
+        # Climb to the top-level terminal under the group.
+        while node is not None and node.parent is not None and node.parent.data and node.parent.data[0] == "t":
+            node = node.parent
+        if node is not None and node.data and node.data[0] == "t":
+            cwd = self.terms.get(node.data[1], {}).get("cwd")
+            if cwd:
+                return cwd
+        return os.getcwd()
+
+    def action_new_session(self) -> None:
+        self.push_screen(NewSessionScreen(self.new_command, self._default_cwd()), self._on_new_session)
+
+    async def _on_new_session(self, values: dict[str, str] | None) -> None:
+        if values is None:
+            return
+        try:
+            argv = shlex.split(values["command"])
+        except ValueError as e:
+            self.notify(f"コマンドを読み取れません: {e}", severity="error")
+            return
+        if not argv:
+            return
+        # --no-parent: started from hcdash, the session must not end with it
+        # (by default, a terminal started inside an hc terminal is its child).
+        cmd = [self.hc, "run", "--bg", "--json", "--no-parent"]
+        cwd = os.path.expanduser(values.get("cwd") or "")
+        if cwd:
+            cmd += ["--cwd", cwd]
+        if values.get("name"):
+            cmd += ["--name", values["name"]]
+        for label in self.labels:  # keep it visible under --label filters
+            cmd += ["--label", label]
+        cmd += ["--", *argv]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await proc.communicate()
+        except OSError as e:
+            self.notify(f"起動できませんでした: {e}", severity="error")
+            return
+        t: Any = None
+        try:
+            t = json.loads(out)
+        except ValueError:
+            pass
+        if proc.returncode != 0 or not isinstance(t, dict) or not t.get("address"):
+            self.notify(f"起動できませんでした: {_hc_error(out, err)}", severity="error")
+            return
+        address = t["address"]
+        self.terms.setdefault(address, t)  # until hc events reports it
+        self._schedule_render()
+        await self._attach_address(address, t.get("name") or address)
 
     def action_toggle_finished(self) -> None:
         self.show_finished = not self.show_finished
@@ -447,6 +556,19 @@ class HcDash(App):
             self._events_proc.terminate()
 
 
+def _hc_error(out: bytes, err: bytes) -> str:
+    """hc's error message from its JSON error, or its raw output."""
+    for raw in (out, err):
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(msg, dict) and isinstance(msg.get("error"), dict):
+            return str(msg["error"].get("message") or msg["error"])
+    text = (err or out).decode(errors="replace").strip()
+    return text or "不明なエラー"
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="hcdash", description="herdr-core (hc) のターミナルを一覧するダッシュボード")
     p.add_argument("--all", action="store_true", help="終了したターミナルも表示する")
@@ -455,6 +577,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--sound-done", default=None, metavar="FILE", help="working から done / idle に変わったときの音")
     p.add_argument("--sound-blocked", default=None, metavar="FILE", help="blocked になったときの音")
     p.add_argument("--sound-error", default=None, metavar="FILE", help="error になったときの音")
+    p.add_argument("--new-command", default=os.environ.get("HCDASH_NEW_COMMAND", "claude"), metavar="CMD",
+                   help="n で新しいセッションを起動するときの既定のコマンド（既定: claude）")
     p.add_argument("--hc", default=os.environ.get("HCDASH_HC", "hc"), help="hc コマンドのパス")
     args = p.parse_args(argv)
 
@@ -464,7 +588,8 @@ def main(argv: list[str] | None = None) -> None:
     for kind, path in (("done", args.sound_done), ("blocked", args.sound_blocked), ("error", args.sound_error)):
         if path:
             notifier.sounds[kind] = path
-    HcDash(hc=args.hc, labels=args.label, show_finished=args.all, notifier=notifier).run()
+    HcDash(hc=args.hc, labels=args.label, show_finished=args.all, notifier=notifier,
+           new_command=args.new_command).run()
 
 
 if __name__ == "__main__":
