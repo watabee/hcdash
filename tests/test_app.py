@@ -219,6 +219,99 @@ async def test_new_session_escape_and_errors(tmp_path, monkeypatch):
     assert calls == []
 
 
+
+def managing_hc(tmp_path, rm_code=0):
+    """events: SNAPSHOT; kill / get / rm: log each call to calls.log.
+    get reports the terminal finished; rm exits with rm_code."""
+    path = tmp_path / "hc"
+    log = tmp_path / "calls.log"
+    err = json.dumps({"error": {"kind": "state", "message": "still running"}})
+    path.write_text(textwrap.dedent(f"""\
+        #!/bin/sh
+        if [ "$1" = events ]; then
+          echo '{json.dumps(SNAPSHOT)}'
+          exec sleep 30
+        fi
+        echo "$*" >> {log}
+        case "$1" in
+          get) echo '{{"address":"'$2'","state":"finished"}}' ;;
+          rm) [ {rm_code} = 0 ] || {{ echo '{err}'; exit {rm_code}; }} ;;
+        esac
+        exit 0
+        """))
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path), log
+
+
+def calls_in(log):
+    return log.read_text().splitlines() if log.exists() else []
+
+
+async def test_x_asks_then_ends_the_selected_session(tmp_path):
+    from hcdash.app import ConfirmScreen
+
+    hc, log = managing_hc(tmp_path)
+    app = HcDash(hc=hc, notifier=Notifier(player=lambda _: None))
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        await pilot.press("down", "x")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("enter", "n")  # enter does not confirm; n cancels
+        await pilot.pause(0.2)
+        assert not isinstance(app.screen, ConfirmScreen) and calls_in(log) == []
+        await pilot.press("x", "y")
+        await wait_for(pilot, lambda: calls_in(log))
+    assert calls_in(log) == ["kill t2 --json"]
+
+
+async def test_d_ends_and_removes_a_live_session(tmp_path):
+    from hcdash.app import ConfirmScreen
+    from textual.widgets import Label
+
+    hc, log = managing_hc(tmp_path)
+    app = HcDash(hc=hc, notifier=Notifier(player=lambda _: None))
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        await pilot.press("d")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, ConfirmScreen)
+        text = " ".join(str(l.render()) for l in app.screen.query(Label))
+        assert "終了して削除" in text and "子のターミナル 1 個" in text and "orchestrator" in text
+        await pilot.press("y")
+        await wait_for(pilot, lambda: "t1" not in app.terms)
+    assert calls_in(log) == ["kill t1 --json", "get t1 --json", "rm t1 --json"]
+
+
+async def test_remove_failure_is_reported(tmp_path, monkeypatch):
+    hc, log = managing_hc(tmp_path, rm_code=2)
+    app = HcDash(hc=hc, notifier=Notifier(player=lambda _: None))
+    notes = []
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        app.terms["t2"]["state"] = "finished"  # finished: rm only, no kill
+        monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(msg))
+        await pilot.press("down", "d", "y")
+        await wait_for(pilot, lambda: notes)
+    assert calls_in(log) == ["rm t2 --json"]
+    assert "still running" in notes[0] and "t2" in app.terms
+
+
+def test_live_descendants_skip_those_that_outlive_their_parent():
+    app = HcDash(hc="hc", notifier=Notifier(player=lambda _: None))
+    app.terms = {
+        "t1": {"address": "t1", "state": "live"},
+        "t2": {"address": "t2", "parent": "t1", "state": "live", "die_with_parent": True},
+        "t3": {"address": "t3", "parent": "t2", "state": "live"},
+        "t4": {"address": "t4", "parent": "t1", "state": "live", "die_with_parent": False},
+        "t5": {"address": "t5", "parent": "t4", "state": "live"},
+        "t6": {"address": "t6", "parent": "t1", "state": "finished"},
+    }
+    assert [t["address"] for t in app._live_descendants("t1")] == ["t2", "t3"]
+
 def test_returns_to_dashboard_after_detach_in_a_real_terminal(tmp_path):
     """Regression: repaints while suspended filled the stopped writer's queue,
     blocked the event loop, and the app never came back after `hc attach`.

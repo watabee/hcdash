@@ -43,6 +43,8 @@ LABELS = {"unknown": "live"}
 # Frames for the working spinner, advanced every SPINNER_INTERVAL seconds.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPINNER_INTERVAL = 0.1
+# Seconds to wait for a killed terminal to finish before removing it.
+KILL_WAIT = 10.0
 
 
 def ago(ms: int | None, now: float | None = None) -> str:
@@ -154,6 +156,37 @@ class NewSessionScreen(ModalScreen[dict[str, str] | None]):
         self.dismiss(None)
 
 
+class ConfirmScreen(ModalScreen[bool]):
+    """Ask before something that cannot be undone. Only y confirms."""
+
+    DEFAULT_CSS = """
+    ConfirmScreen { align: center middle; }
+    #confirm { width: 72; height: auto; padding: 1 2; border: round $error; background: $surface; }
+    #confirm-title { text-style: bold; }
+    #confirm-hint { margin-top: 1; color: $text-muted; }
+    """
+    BINDINGS = [
+        Binding("y", "answer(True)", "yes"),
+        Binding("n", "answer(False)", "no"),
+        Binding("escape", "answer(False)", "no"),
+    ]
+
+    def __init__(self, title: str, body: str) -> None:
+        super().__init__()
+        self._title = title
+        self._body = body
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm"):
+            yield Label(self._title, id="confirm-title")
+            if self._body:
+                yield Label(self._body)
+            yield Label("y: 実行 / n・esc: やめる", id="confirm-hint")
+
+    def action_answer(self, yes: bool) -> None:
+        self.dismiss(yes)
+
+
 class HcDash(App):
     TITLE = "hcdash"
     ENABLE_COMMAND_PALETTE = False
@@ -165,6 +198,8 @@ class HcDash(App):
     """
     BINDINGS = [
         Binding("n", "new_session", "new"),
+        Binding("x", "kill", "end"),
+        Binding("d", "remove", "delete"),
         Binding("f", "toggle_finished", "finished"),
         Binding("m", "toggle_mute", "mute"),
         Binding("r", "reconnect", "reload"),
@@ -407,7 +442,7 @@ class HcDash(App):
         detail = self.query_one("#detail", Static)
         t = self._selected_terminal()
         if t is None:
-            detail.update(Text("enter: attach / o: observe / n: new / space: expand / f: finished / m: mute", style="grey50"))
+            detail.update(Text("enter: attach / o: observe / n: new / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
             return
         state = model.display_state(t)
         icon, style = STYLES.get(state, STYLES["unknown"])
@@ -526,26 +561,127 @@ class HcDash(App):
         for label in self.labels:  # keep it visible under --label filters
             cmd += ["--label", label]
         cmd += ["--", *argv]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            out, err = await proc.communicate()
-        except OSError as e:
-            self.notify(f"起動できませんでした: {e}", severity="error")
-            return
-        t: Any = None
-        try:
-            t = json.loads(out)
-        except ValueError:
-            pass
-        if proc.returncode != 0 or not isinstance(t, dict) or not t.get("address"):
-            self.notify(f"起動できませんでした: {_hc_error(out, err)}", severity="error")
+        ok, t, error = await self._run_hc(cmd[1:])
+        if not ok or not isinstance(t, dict) or not t.get("address"):
+            self.notify(f"起動できませんでした: {error or '不明な応答'}", severity="error")
             return
         address = t["address"]
         self.terms.setdefault(address, t)  # until hc events reports it
         self._schedule_render()
         await self._attach_address(address, t.get("name") or address)
+
+    async def _run_hc(self, args: list[str]) -> tuple[bool, Any, str]:
+        """Run `hc ARGS`: (succeeded, its JSON output or None, error message)."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.hc, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await proc.communicate()
+        except OSError as e:
+            return False, None, str(e)
+        try:
+            data = json.loads(out)
+        except ValueError:
+            data = None
+        if proc.returncode != 0:
+            return False, data, _hc_error(out, err)
+        return True, data, ""
+
+    def _live_descendants(self, address: str) -> list[Terminal]:
+        """Live terminals that end with this one: its children, theirs, and
+        so on, except those started with --outlive-parent (die_with_parent
+        false), which keep running along with their own children."""
+        out: list[Terminal] = []
+        seen = {address}
+        stack = [address]
+        while stack:
+            parent = stack.pop()
+            for t in self.terms.values():
+                a = t.get("address")
+                if t.get("parent") != parent or a is None or a in seen:
+                    continue
+                if t.get("die_with_parent") is False or t.get("state") == "finished":
+                    continue
+                seen.add(a)
+                stack.append(a)
+                out.append(t)
+        return out
+
+    def _selected_for(self, verb: str) -> Terminal | None:
+        t = self._selected_terminal()
+        if t is None:
+            self.notify(f"{verb}するセッションを選んでください", severity="warning")
+        return t
+
+    def _confirm_body(self, t: Terminal) -> str:
+        lines = [f"{model.agent_name(t)}  {t.get('cwd', '')}"]
+        kids = self._live_descendants(t["address"])
+        if kids and t.get("state") != "finished":
+            names = ", ".join(k.get("name") or k["address"] for k in kids[:5])
+            more = f" ほか {len(kids) - 5} 個" if len(kids) > 5 else ""
+            lines.append(f"子のターミナル {len(kids)} 個も一緒に終了します: {names}{more}")
+        return "\n".join(lines)
+
+    def action_kill(self) -> None:
+        t = self._selected_for("終了")
+        if t is None:
+            return
+        if t.get("state") == "finished":
+            self.notify("このセッションはもう終了しています（d で削除できます）", severity="warning")
+            return
+        address, name = t["address"], t.get("name") or t["address"]
+
+        def answered(yes: bool | None) -> None:
+            if yes:
+                self.run_worker(self._kill(address, name), group="kill")
+
+        self.push_screen(ConfirmScreen(f"{name}（{address}）を終了しますか？", self._confirm_body(t)), answered)
+
+    def action_remove(self) -> None:
+        t = self._selected_for("削除")
+        if t is None:
+            return
+        address, name = t["address"], t.get("name") or t["address"]
+        live = t.get("state") != "finished"
+        title = f"{name}（{address}）を{'終了して' if live else ''}削除しますか？"
+
+        def answered(yes: bool | None) -> None:
+            if yes:
+                self.run_worker(self._remove(address, name, live), group="remove")
+
+        self.push_screen(ConfirmScreen(title, self._confirm_body(t)), answered)
+
+    async def _kill(self, address: str, name: str) -> None:
+        ok, _, error = await self._run_hc(["kill", address, "--json"])
+        if not ok:
+            self.notify(f"{name} を終了できませんでした: {error}", severity="error")
+            return
+        self.notify(f"{name} を終了しました")
+
+    async def _remove(self, address: str, name: str, live: bool) -> None:
+        if live:
+            ok, _, error = await self._run_hc(["kill", address, "--json"])
+            if not ok:
+                self.notify(f"{name} を終了できませんでした: {error}", severity="error")
+                return
+            # hc rm takes only finished terminals; kill hangs up first and
+            # escalates, so wait for hc to report it finished.
+            deadline = time.monotonic() + KILL_WAIT
+            while True:
+                ok, t, _ = await self._run_hc(["get", address, "--json"])
+                if not ok or not isinstance(t, dict) or t.get("state") == "finished":
+                    break
+                if time.monotonic() > deadline:
+                    self.notify(f"{name} が終了しないため削除できませんでした", severity="error")
+                    return
+                await asyncio.sleep(0.2)
+        ok, _, error = await self._run_hc(["rm", address, "--json"])
+        if not ok:
+            self.notify(f"{name} を削除できませんでした: {error}", severity="error")
+            return
+        if self.terms.pop(address, None) is not None:  # until hc events reports it
+            self._schedule_render()
+        self.notify(f"{name} を削除しました")
 
     def action_toggle_finished(self) -> None:
         self.show_finished = not self.show_finished
