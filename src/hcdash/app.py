@@ -472,16 +472,21 @@ class HcDash(App):
         cmd = [self.hc, "attach"] + (["--observe"] if observe else []) + [address]
         mode = "見るだけで接続" if observe else "接続"
         try:
-            with self.suspend():
+            # batch_update: draw nothing while suspended. suspend() stops the
+            # driver's writer thread, but its queue stays and holds only 30
+            # writes; the spinner and incoming events keep repainting, so
+            # the queue fills, the next write blocks the event loop forever,
+            # and the app never resumes after `hc attach` returns.
+            with self.batch_update(), self.suspend():
                 sys.stdout.write(f"\x1b[2J\x1b[H{name} に{mode}します（Ctrl+\\ でダッシュボードに戻ります）\n")
                 sys.stdout.flush()
                 # Run off the event loop so `hc events` keeps being read and
-                # alert sounds still play while the user is attached. Output
-                # is not drawn while suspended: the driver's writer is stopped.
+                # alert sounds still play while the user is attached.
                 await asyncio.to_thread(subprocess.run, cmd)
         except Exception as e:  # SuspendNotSupported and friends
             self.notify(f"接続できませんでした: {e}", severity="error")
         self._render_now()
+        self.refresh(repaint=True, layout=True)
 
     def _default_cwd(self) -> str:
         """The project of the selected row: its root terminal's cwd."""

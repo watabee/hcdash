@@ -218,3 +218,60 @@ async def test_new_session_escape_and_errors(tmp_path, monkeypatch):
     assert "name taken" in notes[0]
     assert calls == []
 
+
+def test_returns_to_dashboard_after_detach_in_a_real_terminal(tmp_path):
+    """Regression: repaints while suspended filled the stopped writer's queue,
+    blocked the event loop, and the app never came back after `hc attach`.
+    Headless runs never write to the driver, so this needs a pty."""
+    import os
+    import pty
+    import select
+    import signal
+    import sys
+    import time
+
+    hc = tmp_path / "hc"
+    hc.write_text(textwrap.dedent(f"""\
+        #!/bin/sh
+        if [ "$1" = events ]; then
+          echo '{json.dumps(SNAPSHOT)}'
+          exec sleep 60
+        fi
+        if [ "$1" = attach ]; then
+          sleep 4
+          exit 0
+        fi
+        """))
+    hc.chmod(hc.stat().st_mode | stat.S_IEXEC)
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - child
+        os.environ["TERM"] = "xterm-256color"
+        os.execv(sys.executable, [sys.executable, "-m", "hcdash", "--no-sound", "--hc", str(hc)])
+    out = bytearray()
+
+    def pump(secs):
+        end = time.time() + secs
+        while time.time() < end:
+            if select.select([fd], [], [], 0.05)[0]:
+                try:
+                    out.extend(os.read(fd, 65536))
+                except OSError:
+                    return
+
+    try:
+        pump(3)  # started; the working spinner is repainting
+        entered = out.count(b"\x1b[?1049h")
+        assert entered >= 1
+        os.write(fd, b"\r")  # attach for 4s
+        pump(6)
+        assert out.count(b"\x1b[?1049h") > entered, "did not come back to the dashboard"
+        os.write(fd, b"q")
+        pump(2)
+        assert os.waitpid(pid, os.WNOHANG)[0] == pid
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+        os.close(fd)
