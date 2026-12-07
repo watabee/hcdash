@@ -138,3 +138,13 @@ async def test_alerts_still_play_while_attached(tmp_path, monkeypatch):
         release.set()
         await pilot.pause(0.2)
         assert "approve Write" in str(app._term_nodes["t2"].label)
+
+
+def test_working_label_spins_and_others_do_not():
+    from hcdash.app import SPINNER, terminal_label
+
+    working = {"address": "t1", "state": "live", "status": {"state": "working"}}
+    done = {"address": "t2", "state": "live", "status": {"state": "done"}}
+    assert str(terminal_label(working, 0))[0] == SPINNER[0]
+    assert str(terminal_label(working, 1))[0] == SPINNER[1]
+    assert str(terminal_label(done, 0)) == str(terminal_label(done, 1))

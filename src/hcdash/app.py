@@ -25,24 +25,21 @@ from .notify import Notifier
 
 STYLES: dict[str, tuple[str, str]] = {
     # state: (icon, style)
-    "working": ("●", "bold dodger_blue1"),
-    "blocked": ("◆", "bold orange1"),
+    "working": ("●", "bold orange1"),
+    "blocked": ("◆", "bold light_coral"),
     "error": ("✖", "bold red"),
-    "done": ("✔", "green"),
-    "idle": ("○", "cyan"),
+    "done": ("✔", "dodger_blue1"),
+    "idle": ("○", "grey62"),
     "finished": ("■", "grey50"),
     "unknown": ("·", "grey50"),
 }
 SUMMARY_ORDER = ["blocked", "error", "working", "done", "idle", "finished", "unknown"]
-LABELS = {
-    "working": "作業中",
-    "blocked": "承認待ち",
-    "error": "エラー",
-    "done": "完了",
-    "idle": "入力待ち",
-    "finished": "終了",
-    "unknown": "実行中",  # live, but the program reports no status (e.g. a shell)
-}
+# Shown as hc's own status words. A live terminal whose program reports no
+# status (a plain shell, for example) shows hc's terminal state instead.
+LABELS = {"unknown": "live"}
+# Frames for the working spinner, advanced every SPINNER_INTERVAL seconds.
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPINNER_INTERVAL = 0.1
 
 
 def ago(ms: int | None, now: float | None = None) -> str:
@@ -58,9 +55,11 @@ def ago(ms: int | None, now: float | None = None) -> str:
     return f"{secs // 86400}d"
 
 
-def terminal_label(t: Terminal) -> Text:
+def terminal_label(t: Terminal, frame: int = 0) -> Text:
     state = model.display_state(t)
     icon, style = STYLES.get(state, STYLES["unknown"])
+    if state == "working":
+        icon = SPINNER[frame % len(SPINNER)]
     label = Text()
     label.append(f"{icon} ", style=style)
     word = LABELS.get(state, state)
@@ -70,7 +69,7 @@ def terminal_label(t: Terminal) -> Text:
     label.append(f"  {model.agent_name(t)}", style="grey62")
     msg = model.status_msg(t)
     if msg:
-        label.append(f"  {msg}", style="italic orange1" if state == "blocked" else "italic grey70")
+        label.append(f"  {msg}", style="italic light_coral" if state == "blocked" else "italic grey70")
     since = ago(t.get("status_ms") or t.get("finished_ms") or t.get("created_ms"))
     if since:
         label.append(f"  {since}", style="grey50")
@@ -102,11 +101,11 @@ def group_label(g: Group) -> Text:
 
 class AgentTree(Tree):
     BINDINGS = [
-        Binding("enter", "app.attach", "接続"),
-        Binding("o", "app.observe", "見るだけ"),
-        Binding("space", "toggle_node", "開閉"),
-        Binding("j", "cursor_down", "下", show=False),
-        Binding("k", "cursor_up", "上", show=False),
+        Binding("enter", "app.attach", "attach"),
+        Binding("o", "app.observe", "observe"),
+        Binding("space", "toggle_node", "expand"),
+        Binding("j", "cursor_down", "down", show=False),
+        Binding("k", "cursor_up", "up", show=False),
     ]
 
 
@@ -120,10 +119,10 @@ class HcDash(App):
     #detail { height: auto; max-height: 8; padding: 0 1; border-top: solid $panel-lighten-2; }
     """
     BINDINGS = [
-        Binding("f", "toggle_finished", "終了分"),
-        Binding("m", "toggle_mute", "消音"),
-        Binding("r", "reconnect", "再読込"),
-        Binding("q", "quit", "終了"),
+        Binding("f", "toggle_finished", "finished"),
+        Binding("m", "toggle_mute", "mute"),
+        Binding("r", "reconnect", "reload"),
+        Binding("q", "quit", "quit"),
     ]
 
     def __init__(
@@ -145,6 +144,7 @@ class HcDash(App):
         self._group_nodes: dict[str, TreeNode] = {}
         self._render_pending = False
         self._fetching: set[str] = set()
+        self._frame = 0
         self._events_proc: asyncio.subprocess.Process | None = None
         self._reconnect_requested = False
 
@@ -163,10 +163,16 @@ class HcDash(App):
         self._render_summary()
         self.run_worker(self._follow_events(), exclusive=True, group="events")
         self.set_interval(5, self._render_now)
+        self.set_interval(SPINNER_INTERVAL, self._spin)
 
-    def on_unmount(self) -> None:
-        if self._events_proc is not None and self._events_proc.returncode is None:
-            self._events_proc.terminate()
+    async def on_unmount(self) -> None:
+        proc = self._events_proc
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                proc.kill()
 
     # ---- data feed -------------------------------------------------------
 
@@ -213,7 +219,7 @@ class HcDash(App):
             self.notifier.alert(res.alert)
             if t is not None and res.alert in ("blocked", "error"):
                 self.notify(
-                    f"{t.get('name') or res.address}: {LABELS[res.alert]} {model.status_msg(t)}",
+                    f"{t.get('name') or res.address}: {res.alert} {model.status_msg(t)}",
                     severity="warning" if res.alert == "blocked" else "error",
                 )
         if res.fetch and res.fetch not in self._fetching:
@@ -260,9 +266,17 @@ class HcDash(App):
                     self._group_nodes[g.name].set_label(group_label(g))
             for addr, node in self._term_nodes.items():
                 if addr in self.terms:
-                    node.set_label(terminal_label(self.terms[addr]))
+                    node.set_label(terminal_label(self.terms[addr], self._frame))
         self._render_summary()
         self._render_detail()
+
+    def _spin(self) -> None:
+        """Advance the spinner on working terminals only."""
+        self._frame += 1
+        for addr, node in self._term_nodes.items():
+            t = self.terms.get(addr)
+            if t is not None and model.display_state(t) == "working":
+                node.set_label(terminal_label(t, self._frame))
 
     def _rebuild(self, groups: list[Group]) -> None:
         tree = self.query_one(AgentTree)
@@ -280,9 +294,9 @@ class HcDash(App):
             addr = n.term["address"]
             data = ("t", addr)
             if n.children:
-                child = parent.add(terminal_label(n.term), data=data, expand=data not in collapsed)
+                child = parent.add(terminal_label(n.term, self._frame), data=data, expand=data not in collapsed)
             else:
-                child = parent.add_leaf(terminal_label(n.term), data=data)
+                child = parent.add_leaf(terminal_label(n.term, self._frame), data=data)
             self._term_nodes[addr] = child  # before children: keeps display order
             for c in n.children:
                 add(child, c)
@@ -345,7 +359,7 @@ class HcDash(App):
         detail = self.query_one("#detail", Static)
         t = self._selected_terminal()
         if t is None:
-            detail.update(Text("Enter: 接続 / o: 見るだけ / space: 開閉 / f: 終了分 / m: 消音", style="grey50"))
+            detail.update(Text("enter: attach / o: observe / space: expand / f: finished / m: mute", style="grey50"))
             return
         state = model.display_state(t)
         icon, style = STYLES.get(state, STYLES["unknown"])
@@ -438,9 +452,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--all", action="store_true", help="終了したターミナルも表示する")
     p.add_argument("--label", action="append", default=[], metavar="K=V", help="このラベルを持つターミナルだけ表示する（複数可）")
     p.add_argument("--no-sound", action="store_true", help="通知音を鳴らさない")
-    p.add_argument("--sound-done", default=None, metavar="FILE", help="完了・入力待ちの音")
-    p.add_argument("--sound-blocked", default=None, metavar="FILE", help="承認待ちの音")
-    p.add_argument("--sound-error", default=None, metavar="FILE", help="エラーの音")
+    p.add_argument("--sound-done", default=None, metavar="FILE", help="working から done / idle に変わったときの音")
+    p.add_argument("--sound-blocked", default=None, metavar="FILE", help="blocked になったときの音")
+    p.add_argument("--sound-error", default=None, metavar="FILE", help="error になったときの音")
     p.add_argument("--hc", default=os.environ.get("HCDASH_HC", "hc"), help="hc コマンドのパス")
     args = p.parse_args(argv)
 
