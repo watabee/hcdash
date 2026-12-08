@@ -111,6 +111,9 @@ class AgentTree(Tree):
         Binding("space", "toggle_node", "expand"),
         Binding("j", "cursor_down", "down", show=False),
         Binding("k", "cursor_up", "up", show=False),
+        # Hidden from the footer, which is already full; listed in the hint.
+        Binding("right_square_bracket", "app.group(1)", "next group", show=False),
+        Binding("left_square_bracket", "app.group(-1)", "prev group", show=False),
     ]
 
 
@@ -449,7 +452,7 @@ class HcDash(App):
         detail = self.query_one("#detail", Static)
         t = self._selected_terminal()
         if t is None:
-            detail.update(Text("enter: attach / o: observe / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
+            detail.update(Text("enter: attach / o: observe / [ ]: group / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
             return
         state = model.display_state(t)
         icon, style = STYLES.get(state, STYLES["unknown"])
@@ -713,6 +716,24 @@ class HcDash(App):
         if self.terms.pop(address, None) is not None:  # until hc events reports it
             self._schedule_render()
         self.notify(f"{name} を削除しました")
+
+    def action_group(self, step: int) -> None:
+        """Move to the first session of the next (step 1) or previous (-1)
+        group. Stops at the first and last group."""
+        groups = list(self._group_nodes.values())
+        if not groups:
+            return
+        node = self.query_one(AgentTree).cursor_node
+        while node is not None and not (node.data and node.data[0] == "g"):
+            node = node.parent
+        here = groups.index(node) if node in groups else (-1 if step > 0 else len(groups))
+        target = here + step
+        if not 0 <= target < len(groups):
+            return
+        group = groups[target]
+        group.expand()
+        first = group.children[0] if group.children else group
+        self.call_after_refresh(self._move_cursor, first)
 
     def action_toggle_finished(self) -> None:
         self.show_finished = not self.show_finished

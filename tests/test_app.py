@@ -397,3 +397,28 @@ async def test_c_fills_the_form_to_resume_a_finished_session(tmp_path, monkeypat
         assert app.screen.query_one("#new-command", Input).value == "claude --resume sess-1"
         assert app.screen.query_one("#new-cwd", Input).value == "/w/proj"
         assert app.screen.query_one("#new-name", Input).value == "orchestrator"
+
+
+async def test_brackets_jump_to_the_first_session_of_a_group(tmp_path):
+    other = {"address": "t5", "name": "solo", "cwd": "/w/zeta", "state": "live", "parent": None,
+             "status": {"app": "codex", "state": "idle"}, "created_ms": 5}
+    child = {"address": "t6", "name": "helper", "cwd": "/w/zeta", "state": "live", "parent": "t5",
+             "status": None, "created_ms": 6}
+    snap = {**SNAPSHOT, "terminals": [*SNAPSHOT["terminals"], other, child]}
+    app = HcDash(hc=scripted_hc(tmp_path, [snap]), notifier=Notifier(player=lambda _: None))
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        await pilot.press("down")  # t2, inside proj
+        app._group_nodes["zeta"].collapse()
+        await pilot.press("right_square_bracket")
+        await wait_for(pilot, lambda: tree.cursor_node.data == ("t", "t5"))
+        assert app._group_nodes["zeta"].is_expanded
+        await pilot.press("down", "right_square_bracket")  # on t6; zeta is the last group
+        await pilot.pause(0.1)
+        assert tree.cursor_node.data == ("t", "t6")
+        await pilot.press("left_square_bracket")
+        await wait_for(pilot, lambda: tree.cursor_node.data == ("t", "t1"))
+        await pilot.press("left_square_bracket")  # proj is the first group
+        await pilot.pause(0.1)
+        assert tree.cursor_node.data == ("t", "t1")
