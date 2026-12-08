@@ -232,6 +232,13 @@ def managing_hc(tmp_path, rm_code=0):
           echo '{json.dumps(SNAPSHOT)}'
           exec sleep 30
         fi
+        if [ "$1" = read ]; then
+          echo '{{"complete":true,"how":"screen","text":"screen of '$2'"}}'
+          exit 0
+        fi
+        if [ "$1" = attach ]; then  # the preview's observing attach
+          exec sleep 30
+        fi
         echo "$*" >> {log}
         case "$1" in
           get) echo '{{"address":"'$2'","state":"finished"}}' ;;
@@ -422,3 +429,64 @@ async def test_brackets_jump_to_the_first_session_of_a_group(tmp_path):
         await pilot.press("left_square_bracket")  # proj is the first group
         await pilot.pause(0.1)
         assert tree.cursor_node.data == ("t", "t1")
+
+
+def reading_hc(tmp_path):
+    """events: SNAPSHOT; read: numbered lines; attach: colored lines."""
+    path = tmp_path / "hc"
+    reads = tmp_path / "reads"
+    path.write_text(textwrap.dedent(f"""\
+        #!/bin/sh
+        if [ "$1" = events ]; then
+          echo '{json.dumps(SNAPSHOT)}'
+          exec sleep 30
+        fi
+        if [ "$1" = read ]; then
+          echo "$2" >> {reads}
+          python3 -c 'import json,sys; print(json.dumps({{"text": "\\n".join(f"{{sys.argv[1]}} line {{i}}" for i in range(1, 101))}}))' "$2"
+          exit 0
+        fi
+        if [ "$1" = attach ]; then
+          for last; do :; done
+          printf 'plain \\033[31mred-%s\\033[0m \\033[=5;1u\\r\\n' "$last"
+          printf 'mode=%s\\r\\n' "$2"
+          exec sleep 30
+        fi
+        """))
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path), reads
+
+
+async def test_preview_watches_live_sessions_in_color(tmp_path):
+    hc, reads = reading_hc(tmp_path)
+    app = HcDash(hc=hc, notifier=Notifier(player=lambda _: None))
+    async with app.run_test(size=(140, 30)) as pilot:
+        preview = app.query_one("#preview")
+        await wait_for(pilot, lambda: "red-t1" in str(preview.render()))
+        text = preview.render()
+        assert "5;1u" not in str(text)  # kitty keyboard sequences are dropped
+        red = [span for span in text.spans if "red" in str(span.style)]
+        assert red and str(text)[red[0].start:red[0].end] == "red-t1"
+        assert "mode=--observe" in str(text)
+        assert preview.border_title.startswith("launcher")
+        await pilot.press("down")
+        await wait_for(pilot, lambda: "red-t2" in str(preview.render()))
+        assert not reads.exists()  # live sessions are not polled with hc read
+        await pilot.press("p")  # hide: the tree takes the width, nothing runs
+        await wait_for(pilot, lambda: not preview.running)
+        assert not preview.display
+
+
+async def test_preview_reads_finished_sessions(tmp_path):
+    hc, reads = reading_hc(tmp_path)
+    app = HcDash(hc=hc, show_finished=True, notifier=Notifier(player=lambda _: None))
+    async with app.run_test(size=(140, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        app.terms["t2"]["state"] = "finished"
+        await pilot.press("down")
+        preview = app.query_one("#preview")
+        await wait_for(pilot, lambda: "t2 line 100" in str(preview.render()))
+        assert "t2 line 1\n" not in str(preview.render())  # only the bottom that fits
+
+

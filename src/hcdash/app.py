@@ -17,7 +17,7 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Input, Label, Static, Tree
 from textual.widgets.tree import TreeNode
@@ -25,6 +25,7 @@ from textual.widgets.tree import TreeNode
 from . import model, resume
 from .model import Group, Node, Terminal
 from .notify import Notifier
+from .termview import TermView
 
 STYLES: dict[str, tuple[str, str]] = {
     # state: (icon, style)
@@ -43,6 +44,10 @@ LABELS = {"unknown": "live"}
 # Frames for the working spinner, advanced every SPINNER_INTERVAL seconds.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPINNER_INTERVAL = 0.1
+# Preview: wait this long after the cursor stops before reading the screen,
+# and read the selected terminal again this often.
+PREVIEW_DEBOUNCE = 0.15
+PREVIEW_INTERVAL = 2.0
 # Seconds to wait for a killed terminal to finish before removing it.
 KILL_WAIT = 10.0
 
@@ -202,7 +207,12 @@ class HcDash(App):
     CSS = """
     Screen { layout: vertical; }
     #summary { height: 1; padding: 0 1; background: $panel; }
-    AgentTree { height: 1fr; }
+    #main { height: 1fr; }
+    AgentTree { height: 1fr; width: 1fr; }
+    #preview {
+        width: 1fr; height: 1fr; padding: 0 1;
+        border: round $panel-lighten-2; border-title-color: $text; border-title-style: bold;
+    }
     #detail { height: auto; max-height: 8; padding: 0 1; border-top: solid $panel-lighten-2; }
     """
     BINDINGS = [
@@ -212,6 +222,7 @@ class HcDash(App):
         Binding("d", "remove", "delete"),
         Binding("f", "toggle_finished", "finished"),
         Binding("m", "toggle_mute", "mute"),
+        Binding("p", "toggle_preview", "preview", show=False),
         Binding("r", "reconnect", "reload"),
         Binding("q", "quit", "quit"),
     ]
@@ -240,6 +251,11 @@ class HcDash(App):
         self._frame = 0
         self._events_proc: asyncio.subprocess.Process | None = None
         self._reconnect_requested = False
+        self._preview_timer: Any = None
+        self._preview_for: str | None = None
+        self._preview_text = ""
+        self._preview_seq = 0
+        self._attached = False
 
     def compose(self) -> ComposeResult:
         yield Static(id="summary")
@@ -247,7 +263,9 @@ class HcDash(App):
         tree.show_root = False
         tree.auto_expand = False
         tree.guide_depth = 3
-        yield tree
+        with Horizontal(id="main"):
+            yield tree
+            yield TermView(self.hc, id="preview")
         yield Static(id="detail")
         yield Footer()
 
@@ -256,6 +274,7 @@ class HcDash(App):
         self._render_summary()
         self.run_worker(self._follow_events(), exclusive=True, group="events")
         self.set_interval(5, self._render_now)
+        self.set_interval(PREVIEW_INTERVAL, self._refresh_preview)
         self.set_interval(SPINNER_INTERVAL, self._spin)
 
     async def on_unmount(self) -> None:
@@ -452,7 +471,7 @@ class HcDash(App):
         detail = self.query_one("#detail", Static)
         t = self._selected_terminal()
         if t is None:
-            detail.update(Text("enter: attach / o: observe / [ ]: group / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
+            detail.update(Text("enter: attach / o: observe / [ ]: group / p: preview / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
             return
         state = model.display_state(t)
         icon, style = STYLES.get(state, STYLES["unknown"])
@@ -484,6 +503,82 @@ class HcDash(App):
 
     def on_tree_node_highlighted(self, _event: Tree.NodeHighlighted) -> None:
         self._render_detail()
+        self._schedule_preview()
+
+    # ---- preview ---------------------------------------------------------
+
+    def _schedule_preview(self) -> None:
+        """Read the selected terminal's screen once the cursor settles."""
+        if self._preview_timer is not None:
+            self._preview_timer.stop()
+        self._preview_timer = self.set_timer(PREVIEW_DEBOUNCE, self._refresh_preview)
+
+    def _refresh_preview(self) -> None:
+        """Show the selected terminal: live ones through an observing attach
+        (colors, updates as they come), finished ones from `hc read`."""
+        preview = self.query_one("#preview", TermView)
+        if not preview.display or self._attached:
+            return
+        t = self._selected_terminal()
+        if t is None:
+            self._preview_for = None
+            preview.border_title = None
+            self.run_worker(preview.stop(), group="preview")
+            preview.show_text(Text("セッションを選ぶと、その画面をここに表示します", style="grey50"))
+            return
+        address = t["address"]
+        preview.border_title = f"{t.get('name') or address}  {address}"
+        if t.get("state") == "finished":
+            if address == self._preview_for and preview.mode is None:
+                return  # a finished screen does not change
+            self._preview_for = address
+            self.run_worker(preview.stop(), group="preview")
+            preview.show_text(Text("読み込み中…", style="grey50"))
+            self._preview_seq += 1
+            self.run_worker(self._read_screen(address, self._preview_seq), group="preview-read")
+            return
+        cols, rows = t.get("cols") or 200, t.get("rows") or 120
+        screen = preview.screen_
+        if (address == self._preview_for and preview.mode == "observe" and preview.running
+                and screen is not None and (screen.columns, screen.lines) == (cols, rows)):
+            return  # already watching it, at its size
+        self._preview_for = address
+        self.run_worker(preview.observe(address, cols, rows), group="preview")
+
+    async def _read_screen(self, address: str, seq: int) -> None:
+        ok, data, error = await self._run_hc(["read", address, "--json"])
+        if seq != self._preview_seq or address != self._preview_for:
+            return  # the cursor moved on; a newer read is coming
+        if ok and isinstance(data, dict):
+            self._preview_text = str(data.get("text") or "")
+            self._paint_preview()
+        else:
+            self._preview_text = ""
+            self.query_one("#preview", TermView).show_text(Text(f"画面を読めませんでした: {error}", style="grey50"))
+
+    def _paint_preview(self) -> None:
+        """A finished terminal's text: the bottom that fits."""
+        preview = self.query_one("#preview", TermView)
+        if self._preview_for is None or preview.screen_ is not None:
+            return
+        lines = self._preview_text.rstrip("\n").split("\n") if self._preview_text else []
+        if not lines:
+            preview.show_text(Text("（画面は空です）", style="grey50"))
+            return
+        height = max(1, preview.content_size.height)
+        preview.show_text(Text("\n".join(lines[-height:]), no_wrap=True, overflow="crop"))
+
+    def on_resize(self, _event: Any) -> None:
+        self.call_after_refresh(self._paint_preview)
+
+    def action_toggle_preview(self) -> None:
+        preview = self.query_one("#preview", TermView)
+        preview.display = not preview.display
+        self._preview_for = None
+        if preview.display:
+            self._refresh_preview()
+        else:
+            self.run_worker(preview.stop(), group="preview")
 
     # ---- actions ---------------------------------------------------------
 
@@ -522,6 +617,7 @@ class HcDash(App):
             # writes; the spinner and incoming events keep repainting, so
             # the queue fills, the next write blocks the event loop forever,
             # and the app never resumes after `hc attach` returns.
+            self._attached = True
             with self.batch_update(), self.suspend():
                 sys.stdout.write(f"\x1b[2J\x1b[H{name} に{mode}します（Ctrl+\\ でダッシュボードに戻ります）\n")
                 sys.stdout.flush()
@@ -530,7 +626,10 @@ class HcDash(App):
                 await asyncio.to_thread(subprocess.run, cmd)
         except Exception as e:  # SuspendNotSupported and friends
             self.notify(f"接続できませんでした: {e}", severity="error")
+        finally:
+            self._attached = False
         self._render_now()
+        self._refresh_preview()
         self.refresh(repaint=True, layout=True)
 
     def _default_cwd(self) -> str:
@@ -762,6 +861,25 @@ def _hc_error(out: bytes, err: bytes) -> str:
     return text or "不明なエラー"
 
 
+def allow_long_key_sequences() -> None:
+    """Let text committed by an input method through whole (in the forms).
+
+    textual asks the terminal for the kitty keyboard protocol with associated
+    text, then gives up on any escape sequence over 32 characters and replays
+    it as single keys. Text committed by an input method (four or more
+    Japanese characters, say) arrives as one such sequence, so it turned into
+    `^[115;;26085:...u`. Raise that limit. If a textual release drops it,
+    fall back to plain keys, which bring committed text as ordinary UTF-8.
+    """
+    import textual._xterm_parser as parser
+    import textual.constants
+
+    if hasattr(parser, "_MAX_SEQUENCE_SEARCH_THRESHOLD"):
+        parser._MAX_SEQUENCE_SEARCH_THRESHOLD = 4096  # type: ignore[attr-defined]
+    else:
+        textual.constants.DISABLE_KITTY_KEY = True  # type: ignore[misc]
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="hcdash", description="herdr-core (hc) のターミナルを一覧するダッシュボード")
     p.add_argument("--all", action="store_true", help="終了したターミナルも表示する")
@@ -781,6 +899,7 @@ def main(argv: list[str] | None = None) -> None:
     for kind, path in (("done", args.sound_done), ("blocked", args.sound_blocked), ("error", args.sound_error)):
         if path:
             notifier.sounds[kind] = path
+    allow_long_key_sequences()
     HcDash(hc=args.hc, labels=args.label, show_finished=args.all, notifier=notifier,
            new_command=args.new_command).run()
 
