@@ -23,6 +23,7 @@ from textual.widgets import Footer, Input, Label, Static, Tree
 from textual.widgets.tree import TreeNode
 
 from . import model, resume
+from .seen import Seen, default_path
 from .model import Group, Node, Terminal
 from .notify import Notifier
 
@@ -43,6 +44,8 @@ LABELS = {"unknown": "live"}
 # Frames for the working spinner, advanced every SPINNER_INTERVAL seconds.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPINNER_INTERVAL = 0.1
+# Not blue: the tree's cursor row is blue.
+UNREAD_STYLE = "bold white on magenta3"
 # Seconds to wait for a killed terminal to finish before removing it.
 KILL_WAIT = 10.0
 
@@ -60,7 +63,11 @@ def ago(ms: int | None, now: float | None = None) -> str:
     return f"{secs // 86400}d"
 
 
-def terminal_label(t: Terminal, frame: int = 0) -> Text:
+def unread_badge(n: int | None = None) -> Text:
+    return Text(" 未読 " if n is None else f" 未読 {n} ", style=UNREAD_STYLE)
+
+
+def terminal_label(t: Terminal, frame: int = 0, unread: bool = False) -> Text:
     state = model.display_state(t)
     icon, style = STYLES.get(state, STYLES["unknown"])
     if state == "working":
@@ -71,6 +78,9 @@ def terminal_label(t: Terminal, frame: int = 0) -> Text:
     label.append(word + " " * max(0, 8 - cell_len(word)), style=style)
     label.append("  ")
     label.append(t.get("name") or t.get("address") or "?", style="bold" if state != "finished" else "grey50")
+    if unread:
+        label.append(" ")
+        label.append_text(unread_badge())
     label.append(f"  {model.agent_name(t)}", style="grey62")
     msg = model.status_msg(t)
     if msg:
@@ -95,12 +105,15 @@ def counts_text(terms: list[Terminal]) -> Text:
     return out
 
 
-def group_label(g: Group) -> Text:
+def group_label(g: Group, unread: int = 0) -> Text:
     terms = g.all_terminals()
     label = Text()
     label.append(f"{g.name}", style="bold underline")
     label.append(f"  ({len(terms)})", style="grey50")
     label.append_text(counts_text(terms))
+    if unread:
+        label.append("  ")
+        label.append_text(unread_badge(unread))
     return label
 
 
@@ -205,6 +218,7 @@ class HcDash(App):
     BINDINGS = [
         Binding("n", "new_session", "new"),
         Binding("c", "resume", "resume"),
+        Binding("u", "next_unread", "unread"),
         Binding("x", "kill", "end"),
         Binding("d", "remove", "delete"),
         Binding("f", "toggle_finished", "finished"),
@@ -220,8 +234,10 @@ class HcDash(App):
         show_finished: bool = False,
         notifier: Notifier | None = None,
         new_command: str = "claude",
+        seen: Seen | None = None,
     ) -> None:
         super().__init__()
+        self.seen = seen or Seen()
         self.hc = hc
         self.new_command = new_command
         self.labels = labels or []
@@ -304,6 +320,9 @@ class HcDash(App):
         res = model.apply_line(self.terms, msg)
         if res.snapshot:
             self.connected = True
+            self.seen.baseline(self.terms)
+            if not self.labels:  # a filtered snapshot is not the whole list
+                self.seen.prune(self.terms)
         if res.alert:
             t = self.terms.get(res.address or "")
             self.notifier.alert(res.alert)
@@ -353,12 +372,18 @@ class HcDash(App):
         else:
             for g in groups:
                 if g.name in self._group_nodes:
-                    self._group_nodes[g.name].set_label(group_label(g))
+                    self._group_nodes[g.name].set_label(self._group_label(g))
             for addr, node in self._term_nodes.items():
                 if addr in self.terms:
-                    node.set_label(terminal_label(self.terms[addr], self._frame))
+                    node.set_label(self._label(self.terms[addr]))
         self._render_summary()
         self._render_detail()
+
+    def _label(self, t: Terminal) -> Text:
+        return terminal_label(t, self._frame, self.seen.is_unread(t))
+
+    def _group_label(self, g: Group) -> Text:
+        return group_label(g, sum(1 for t in g.all_terminals() if self.seen.is_unread(t)))
 
     def _spin(self) -> None:
         """Advance the spinner on working terminals only."""
@@ -366,7 +391,7 @@ class HcDash(App):
         for addr, node in self._term_nodes.items():
             t = self.terms.get(addr)
             if t is not None and model.display_state(t) == "working":
-                node.set_label(terminal_label(t, self._frame))
+                node.set_label(self._label(t))
 
     def _rebuild(self, groups: list[Group]) -> None:
         tree = self.query_one(AgentTree)
@@ -384,16 +409,16 @@ class HcDash(App):
             addr = n.term["address"]
             data = ("t", addr)
             if n.children:
-                child = parent.add(terminal_label(n.term, self._frame), data=data, expand=data not in collapsed)
+                child = parent.add(self._label(n.term), data=data, expand=data not in collapsed)
             else:
-                child = parent.add_leaf(terminal_label(n.term, self._frame), data=data)
+                child = parent.add_leaf(self._label(n.term), data=data)
             self._term_nodes[addr] = child  # before children: keeps display order
             for c in n.children:
                 add(child, c)
 
         for g in groups:
             data = ("g", g.name)
-            gnode = tree.root.add(group_label(g), data=data, expand=data not in collapsed)
+            gnode = tree.root.add(self._group_label(g), data=data, expand=data not in collapsed)
             self._group_nodes[g.name] = gnode
             for r in g.roots:
                 add(gnode, r)
@@ -432,6 +457,10 @@ class HcDash(App):
         text.append("hcdash", style="bold")
         text.append(f"  {len(live)} terminals", style="grey62")
         text.append_text(counts_text(live))
+        unread = sum(1 for t in live if self.seen.is_unread(t))
+        if unread:
+            text.append("  ")
+            text.append_text(unread_badge(unread))
         flags = []
         if not self.connected:
             flags.append("接続中…" if note is None else note)
@@ -449,7 +478,7 @@ class HcDash(App):
         detail = self.query_one("#detail", Static)
         t = self._selected_terminal()
         if t is None:
-            detail.update(Text("enter: attach / o: observe / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
+            detail.update(Text("enter: attach / o: observe / u: next unread / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
             return
         state = model.display_state(t)
         icon, style = STYLES.get(state, STYLES["unknown"])
@@ -510,7 +539,13 @@ class HcDash(App):
             return
         await self._attach_address(t["address"], t.get("name") or t["address"], observe)
 
+    def _see(self, address: str) -> None:
+        t = self.terms.get(address)
+        if t is not None and self.seen.see(t):
+            self.seen.save()
+
     async def _attach_address(self, address: str, name: str, observe: bool = False) -> None:
+        self._see(address)
         cmd = [self.hc, "attach"] + (["--observe"] if observe else []) + [address]
         mode = "見るだけで接続" if observe else "接続"
         try:
@@ -527,6 +562,7 @@ class HcDash(App):
                 await asyncio.to_thread(subprocess.run, cmd)
         except Exception as e:  # SuspendNotSupported and friends
             self.notify(f"接続できませんでした: {e}", severity="error")
+        self._see(address)  # what it did while attached was seen too
         self._render_now()
         self.refresh(repaint=True, layout=True)
 
@@ -714,6 +750,26 @@ class HcDash(App):
             self._schedule_render()
         self.notify(f"{name} を削除しました")
 
+    def action_next_unread(self) -> None:
+        """Move to the next unread terminal after the cursor, wrapping."""
+        nodes = list(self._term_nodes.items())
+        if not nodes:
+            return
+        tree = self.query_one(AgentTree)
+        cursor = tree.cursor_node
+        start = next((i for i, (_, n) in enumerate(nodes) if n is cursor), -1)
+        for i in range(1, len(nodes) + 1):
+            addr, node = nodes[(start + i) % len(nodes)]
+            t = self.terms.get(addr)
+            if t is not None and self.seen.is_unread(t):
+                parent = node.parent
+                while parent is not None:  # open collapsed ancestors
+                    parent.expand()
+                    parent = parent.parent
+                self.call_after_refresh(self._move_cursor, node)
+                return
+        self.notify("未読のセッションはありません")
+
     def action_toggle_finished(self) -> None:
         self.show_finished = not self.show_finished
         self._render_now()
@@ -761,7 +817,7 @@ def main(argv: list[str] | None = None) -> None:
         if path:
             notifier.sounds[kind] = path
     HcDash(hc=args.hc, labels=args.label, show_finished=args.all, notifier=notifier,
-           new_command=args.new_command).run()
+           new_command=args.new_command, seen=Seen(default_path())).run()
 
 
 if __name__ == "__main__":

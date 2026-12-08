@@ -397,3 +397,34 @@ async def test_c_fills_the_form_to_resume_a_finished_session(tmp_path, monkeypat
         assert app.screen.query_one("#new-command", Input).value == "claude --resume sess-1"
         assert app.screen.query_one("#new-cwd", Input).value == "/w/proj"
         assert app.screen.query_one("#new-name", Input).value == "orchestrator"
+
+
+DONE_T2 = {"jsonrpc": "2.0", "method": "event", "params": {
+    "terminal": "t2", "type": "status", "seq": 2,
+    "data": {"status": {"app": "claude-code", "state": "done"}, "turn": 1},
+}}
+
+
+async def test_unread_badge_until_attached(tmp_path, monkeypatch):
+    import contextlib
+    import hcdash.app as appmod
+
+    calls = []
+    monkeypatch.setattr(appmod.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    app = HcDash(hc=scripted_hc(tmp_path, [SNAPSHOT, DONE_T2], delay=0.6),
+                 notifier=Notifier(player=lambda _: None))
+    monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+    async with app.run_test(size=(140, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        assert "未読" not in str(app._term_nodes["t1"].label)  # there at startup: seen
+        await wait_for(pilot, lambda: "未読" in str(app._term_nodes["t2"].label))
+        assert "未読 1" in str(app._group_nodes["proj"].label)
+        assert "未読 1" in str(app.query_one("#summary").render())
+        await pilot.press("u")
+        await wait_for(pilot, lambda: tree.cursor_node.data == ("t", "t2"))
+        await pilot.press("enter")
+        await wait_for(pilot, lambda: calls)
+        await pilot.pause(0.1)
+        assert "未読" not in str(app._term_nodes["t2"].label)
+        assert "未読" not in str(app.query_one("#summary").render())
