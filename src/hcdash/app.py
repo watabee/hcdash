@@ -22,7 +22,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Footer, Input, Label, Static, Tree
 from textual.widgets.tree import TreeNode
 
-from . import model
+from . import model, resume
 from .model import Group, Node, Terminal
 from .notify import Notifier
 
@@ -122,24 +122,30 @@ class NewSessionScreen(ModalScreen[dict[str, str] | None]):
     #new-session { width: 80; height: auto; padding: 1 2; border: round $accent; background: $surface; }
     #new-session Label { margin-top: 1; color: $text-muted; }
     #new-session #new-title { margin-top: 0; color: $text; text-style: bold; }
+    #new-session #new-note { margin-top: 0; color: $text-muted; }
     #new-session #new-hint { margin-top: 1; color: $text-muted; }
     """
     BINDINGS = [Binding("escape", "cancel", "cancel")]
 
-    def __init__(self, command: str, cwd: str) -> None:
+    def __init__(self, command: str, cwd: str, name: str = "", title: str = "新しいセッション", note: str = "") -> None:
         super().__init__()
         self._command = command
         self._cwd = cwd
+        self._name = name
+        self._title = title
+        self._note = note
 
     def compose(self) -> ComposeResult:
         with Vertical(id="new-session"):
-            yield Label("新しいセッション", id="new-title")
+            yield Label(self._title, id="new-title")
+            if self._note:
+                yield Label(self._note, id="new-note")
             yield Label("コマンド")
             yield Input(self._command, id="new-command")
             yield Label("作業ディレクトリ")
             yield Input(self._cwd, id="new-cwd")
             yield Label("名前（空なら hc が付けます）")
-            yield Input("", placeholder="a-z 0-9 - _", id="new-name")
+            yield Input(self._name, placeholder="a-z 0-9 - _", id="new-name")
             yield Label("enter: 起動して接続 / tab: 次の欄 / esc: やめる", id="new-hint")
 
     def on_input_submitted(self, _event: Input.Submitted) -> None:
@@ -198,6 +204,7 @@ class HcDash(App):
     """
     BINDINGS = [
         Binding("n", "new_session", "new"),
+        Binding("c", "resume", "resume"),
         Binding("x", "kill", "end"),
         Binding("d", "remove", "delete"),
         Binding("f", "toggle_finished", "finished"),
@@ -442,7 +449,7 @@ class HcDash(App):
         detail = self.query_one("#detail", Static)
         t = self._selected_terminal()
         if t is None:
-            detail.update(Text("enter: attach / o: observe / n: new / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
+            detail.update(Text("enter: attach / o: observe / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
             return
         state = model.display_state(t)
         icon, style = STYLES.get(state, STYLES["unknown"])
@@ -539,6 +546,30 @@ class HcDash(App):
 
     def action_new_session(self) -> None:
         self.push_screen(NewSessionScreen(self.new_command, self._default_cwd()), self._on_new_session)
+
+    async def action_resume(self) -> None:
+        t = self._selected_for("再開")
+        if t is None:
+            return
+        if t.get("state") != "finished":
+            self.notify("このセッションは実行中です（enter で接続できます）", severity="warning")
+            return
+        others = list(self.terms.values())
+        found = await asyncio.to_thread(resume.resume_command, t, others)
+        if found is None:
+            self.notify("再開できるのは Claude Code と Codex のセッションだけです", severity="warning")
+            return
+        command, exact = found
+        name = t.get("name") or t["address"]
+        note = (
+            "このセッションの会話を見つけました" if exact
+            else "会話を特定できませんでした。起動後に一覧から選んでください"
+        )
+        self.push_screen(
+            NewSessionScreen(command, t.get("cwd") or os.getcwd(), t.get("name") or "",
+                             title=f"{name}（{t['address']}）を再開", note=note),
+            self._on_new_session,
+        )
 
     async def _on_new_session(self, values: dict[str, str] | None) -> None:
         if values is None:

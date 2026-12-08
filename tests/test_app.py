@@ -368,3 +368,32 @@ def test_returns_to_dashboard_after_detach_in_a_real_terminal(tmp_path):
         except (ProcessLookupError, ChildProcessError):
             pass
         os.close(fd)
+
+
+async def test_c_fills_the_form_to_resume_a_finished_session(tmp_path, monkeypatch):
+    from hcdash.app import NewSessionScreen
+    from textual.widgets import Input
+
+    home = tmp_path / "claude"
+    folder = home / "projects" / "-w-proj"
+    folder.mkdir(parents=True)
+    (folder / "sess-1.jsonl").write_text(json.dumps({"timestamp": "1970-01-01T00:00:00.002Z"}) + "\n")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    hc, log = launching_hc(tmp_path, "{}")
+    app = HcDash(hc=hc, show_finished=True, notifier=Notifier(player=lambda _: None))
+    notes = []
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(msg))
+        await pilot.press("down", "c")  # live: nothing to resume
+        await pilot.pause(0.1)
+        assert notes and not isinstance(app.screen, NewSessionScreen)
+        # t1 (also Claude Code, same cwd) started first: the conversation,
+        # begun after t2 started, is t2's.
+        app.terms["t2"].update(state="finished", finished_ms=10_000)
+        await pilot.press("c")
+        await wait_for(pilot, lambda: isinstance(app.screen, NewSessionScreen))
+        assert app.screen.query_one("#new-command", Input).value == "claude --resume sess-1"
+        assert app.screen.query_one("#new-cwd", Input).value == "/w/proj"
+        assert app.screen.query_one("#new-name", Input).value == "orchestrator"
