@@ -490,3 +490,78 @@ async def test_preview_reads_finished_sessions(tmp_path):
         assert "t2 line 1\n" not in str(preview.render())  # only the bottom that fits
 
 
+
+async def test_t_opens_a_ghostty_tab_and_brings_it_back(tmp_path, monkeypatch):
+    import hcdash.app as appmod
+    from hcdash import ghostty
+
+    calls = []
+
+    async def fake_open_tab(command, tab_id=""):
+        calls.append((command, tab_id))
+        return ("tab-1", bool(tab_id))
+
+    monkeypatch.setattr(appmod.ghostty, "open_tab", fake_open_tab)
+    app = HcDash(hc=scripted_hc(tmp_path, [SNAPSHOT]), notifier=Notifier(player=lambda _: None))
+    notes = []
+    async with app.run_test(size=(120, 30)) as pilot:
+        tree = app.query_one(AgentTree)
+        await wait_for(pilot, lambda: tree.cursor_node is not None and tree.cursor_node.data == ("t", "t1"))
+        monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(msg))
+        await pilot.press("down", "t")
+        await wait_for(pilot, lambda: len(calls) == 1)
+        await pilot.press("t")  # again: bring back the same tab
+        await wait_for(pilot, lambda: len(calls) == 2)
+
+        async def refused(command, tab_id=""):
+            raise ghostty.GhosttyError("Ghostty を操作する許可がありません")
+
+        monkeypatch.setattr(appmod.ghostty, "open_tab", refused)
+        await pilot.press("up", "t")
+        await wait_for(pilot, lambda: any("許可" in n for n in notes))
+    assert calls[0] == (f"{app.hc} attach t2", "")
+    assert calls[1] == (f"{app.hc} attach t2", "tab-1")
+    assert len([n for n in notes if "新しいタブ" in n]) == 1
+
+
+async def test_ghostty_open_tab_passes_arguments_not_script_text(monkeypatch):
+    import sys
+    from hcdash import ghostty
+
+    seen = {}
+
+    class Proc:
+        returncode = 0
+
+        async def communicate(self, data):
+            seen["script"] = data.decode()
+            return b"new:ABC\n", b""
+
+    async def fake_exec(*args, **kwargs):
+        seen["args"] = args
+        return Proc()
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(ghostty.asyncio, "create_subprocess_exec", fake_exec)
+    tab, existing = await ghostty.open_tab("hc attach 'x\"; do shell script \"rm\"'", "")
+    assert (tab, existing) == ("ABC", False)
+    assert seen["args"][:2] == ("osascript", "-")
+    assert seen["args"][2] == "hc attach 'x\"; do shell script \"rm\"'"
+    assert "do shell script" not in seen["script"]
+
+    class Refused(Proc):
+        returncode = 1
+
+        async def communicate(self, data):
+            return b"", b"execution error: Not authorized to send Apple events to Ghostty. (-1743)"
+
+    async def refused_exec(*args, **kwargs):
+        return Refused()
+
+    monkeypatch.setattr(ghostty.asyncio, "create_subprocess_exec", refused_exec)
+    try:
+        await ghostty.open_tab("hc attach t1")
+    except ghostty.GhosttyError as e:
+        assert "オートメーション" in str(e)
+    else:
+        raise AssertionError("expected GhosttyError")

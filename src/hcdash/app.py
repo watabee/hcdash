@@ -22,7 +22,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Footer, Input, Label, Static, Tree
 from textual.widgets.tree import TreeNode
 
-from . import model, resume
+from . import ghostty, model, resume
 from .model import Group, Node, Terminal
 from .notify import Notifier
 from .termview import TermView
@@ -223,6 +223,7 @@ class HcDash(App):
         Binding("f", "toggle_finished", "finished"),
         Binding("m", "toggle_mute", "mute"),
         Binding("p", "toggle_preview", "preview", show=False),
+        Binding("t", "open_tab", "tab", show=False),
         Binding("r", "reconnect", "reload"),
         Binding("q", "quit", "quit"),
     ]
@@ -256,6 +257,7 @@ class HcDash(App):
         self._preview_text = ""
         self._preview_seq = 0
         self._attached = False
+        self._tabs: dict[str, str] = {}  # address -> Ghostty tab id opened with t
 
     def compose(self) -> ComposeResult:
         yield Static(id="summary")
@@ -471,7 +473,7 @@ class HcDash(App):
         detail = self.query_one("#detail", Static)
         t = self._selected_terminal()
         if t is None:
-            detail.update(Text("enter: attach / o: observe / [ ]: group / p: preview / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
+            detail.update(Text("enter: attach / o: observe / t: ghostty tab / [ ]: group / p: preview / n: new / c: resume / x: end / d: delete / space: expand / f: finished / m: mute", style="grey50"))
             return
         state = model.display_state(t)
         icon, style = STYLES.get(state, STYLES["unknown"])
@@ -631,6 +633,27 @@ class HcDash(App):
         self._render_now()
         self._refresh_preview()
         self.refresh(repaint=True, layout=True)
+
+    async def action_open_tab(self) -> None:
+        """Open the selected session in a Ghostty tab, or bring its tab back."""
+        t = self._selected_terminal()
+        if t is None:
+            self.notify("タブで開くセッションを選んでください", severity="warning")
+            return
+        if t.get("state") == "finished":
+            self.notify("終了したターミナルには接続できません", severity="warning")
+            return
+        address, name = t["address"], t.get("name") or t["address"]
+        # The tab's shell may not have our PATH: give hc by its full path.
+        command = shlex.join([shutil.which(self.hc) or self.hc, "attach", address])
+        try:
+            tab, existing = await ghostty.open_tab(command, self._tabs.get(address, ""))
+        except ghostty.GhosttyError as e:
+            self.notify(str(e), severity="error", timeout=10)
+            return
+        self._tabs[address] = tab
+        if not existing:
+            self.notify(f"{name} を Ghostty の新しいタブで開きました")
 
     def _default_cwd(self) -> str:
         """The project of the selected row: its root terminal's cwd."""
